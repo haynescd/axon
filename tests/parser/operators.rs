@@ -2,7 +2,57 @@
 
 use crate::common::{bin, id};
 use axon::parse;
-use axon::parser::ast::{BinaryOp, Expression, TypeOperator};
+use axon::parser::ast::{BinaryOp, Expression, TypeOperator, UnaryOp};
+
+#[test]
+fn implies_operator_parses() {
+    assert_eq!(
+        parse("a implies b").unwrap(),
+        bin(BinaryOp::Implies, id("a"), id("b"))
+    );
+}
+
+#[test]
+fn or_and_xor_operators_parse() {
+    assert_eq!(
+        parse("a or b").unwrap(),
+        bin(BinaryOp::Or, id("a"), id("b"))
+    );
+    assert_eq!(
+        parse("a xor b").unwrap(),
+        bin(BinaryOp::Xor, id("a"), id("b"))
+    );
+}
+
+#[test]
+fn union_operator_parses() {
+    assert_eq!(
+        parse("a | b").unwrap(),
+        bin(BinaryOp::Union, id("a"), id("b"))
+    );
+}
+
+#[test]
+fn unary_plus_parses() {
+    assert_eq!(
+        parse("+7").unwrap(),
+        Expression::Unary {
+            op: UnaryOp::Pos,
+            operand: Box::new(Expression::Integer(7)),
+        }
+    );
+}
+
+#[test]
+fn backtick_delimited_identifier_parses() {
+    assert_eq!(parse("`Patient`.name").unwrap(), {
+        let base = id("Patient");
+        Expression::Path {
+            base: Box::new(base),
+            field: "name".to_string(),
+        }
+    });
+}
 
 #[test]
 fn equality_operators_parse() {

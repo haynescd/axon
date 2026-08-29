@@ -35,7 +35,7 @@ pub fn parse(input: &str) -> Result<Expression, AxonError> {
 
 fn complete_expression(input: &str) -> PResult<'_, Expression> {
     let (input, expr) = expression(input)?;
-    let (input, _) = ws(input)?;
+    let (input, _) = skip_ws(input)?;
     if !input.is_empty() {
         return Err(fail(input));
     }
@@ -52,36 +52,36 @@ fn fail(input: &str) -> nom::Err<Error<&str>> {
 
 /// Consume whitespace and comments (`// line` and `/* block */`). Returns an
 /// error on an unterminated block comment.
-fn ws(input: &str) -> PResult<'_, ()> {
-    let mut i = input;
+fn skip_ws(input: &str) -> PResult<'_, ()> {
+    let mut remaining = input;
     loop {
-        let trimmed = i.trim_start();
-        if let Some(rest) = trimmed.strip_prefix("//") {
-            i = match rest.find(['\n', '\r']) {
-                Some(p) => &rest[p..],
+        let trimmed = remaining.trim_start_matches([' ', '\t', '\r', '\n']);
+        if let Some(after_slashes) = trimmed.strip_prefix("//") {
+            remaining = match after_slashes.find(['\n', '\r']) {
+                Some(newline) => &after_slashes[newline..],
                 None => "",
             };
             continue;
         }
-        if let Some(rest) = trimmed.strip_prefix("/*") {
-            match rest.find("*/") {
-                Some(p) => {
-                    i = &rest[p + 2..];
+        if let Some(after_open) = trimmed.strip_prefix("/*") {
+            match after_open.find("*/") {
+                Some(close) => {
+                    remaining = &after_open[close + 2..];
                     continue;
                 }
                 None => return Err(fail(input)),
             }
         }
-        i = trimmed;
+        remaining = trimmed;
         break;
     }
-    Ok((i, ()))
+    Ok((remaining, ()))
 }
 
 /// Match a literal symbol (no word-boundary check). Caller must try longer
 /// symbols before their prefixes (e.g. `<=` before `<`).
-fn sym<'a>(s: &str, input: &'a str) -> PResult<'a, ()> {
-    match input.strip_prefix(s) {
+fn sym<'a>(symbol: &str, input: &'a str) -> PResult<'a, ()> {
+    match input.strip_prefix(symbol) {
         Some(rest) => Ok((rest, ())),
         None => Err(fail(input)),
     }
@@ -92,7 +92,7 @@ fn sym<'a>(s: &str, input: &'a str) -> PResult<'a, ()> {
 fn keyword<'a>(word: &str, input: &'a str) -> PResult<'a, ()> {
     match input.strip_prefix(word) {
         Some(rest) => match rest.chars().next() {
-            Some(c) if c.is_alphanumeric() || c == '_' => Err(fail(input)),
+            Some(next_char) if next_char.is_alphanumeric() || next_char == '_' => Err(fail(input)),
             _ => Ok((rest, ())),
         },
         None => Err(fail(input)),
@@ -110,23 +110,28 @@ fn is_ident_char(c: char) -> bool {
 /// Parse an identifier: a plain `[A-Za-z_][A-Za-z0-9_]*` word or a
 /// backtick-delimited identifier. Consumes leading whitespace.
 fn identifier(input: &str) -> PResult<'_, String> {
-    let (input, _) = ws(input)?;
-    if let Some(rest) = input.strip_prefix('`') {
-        match rest.find('`') {
-            Some(p) => Ok((&rest[p + 1..], rest[..p].to_string())),
-            None => Err(fail(input)),
+    let (input, _) = skip_ws(input)?;
+    if let Some(after_backtick) = input.strip_prefix('`') {
+        match after_backtick.find('`') {
+            // A close index of 0 is an empty delimited identifier ("``"), which
+            // is invalid.
+            Some(close) if close > 0 => Ok((
+                &after_backtick[close + 1..],
+                after_backtick[..close].to_string(),
+            )),
+            _ => Err(fail(input)),
         }
     } else {
         let mut chars = input.char_indices();
         match chars.next() {
-            Some((_, c)) if is_ident_start(c) => {}
+            Some((_, first_char)) if is_ident_start(first_char) => {}
             _ => return Err(fail(input)),
         }
-        let end = input[1..]
+        let name_end = input[1..]
             .find(|c: char| !is_ident_char(c))
-            .map(|p| p + 1)
+            .map(|offset| offset + 1)
             .unwrap_or(input.len());
-        Ok((&input[end..], input[..end].to_string()))
+        Ok((&input[name_end..], input[..name_end].to_string()))
     }
 }
 
@@ -138,178 +143,114 @@ fn expression(input: &str) -> PResult<'_, Expression> {
     implies_expr(input)
 }
 
-fn implies_expr(input: &str) -> PResult<'_, Expression> {
-    let (mut input, mut left) = or_expr(input)?;
+/// Parse one left-associative binary-operator tier of the precedence ladder:
+/// parse a `parse_operand`-level operand, then repeatedly fold this tier's
+/// operators while they keep matching. `operators` is tried in order, so a
+/// longer symbol must precede its prefix (e.g. `!=` before `=`). Each operator
+/// is consumed exactly once via [`Token::consume`].
+fn left_associative_binary<'a>(
+    input: &'a str,
+    parse_operand: fn(&str) -> PResult<'_, Expression>,
+    operators: &[(Token, BinaryOp)],
+) -> PResult<'a, Expression> {
+    let (mut input, mut left) = parse_operand(input)?;
     loop {
-        let (aw, _) = ws(input)?;
-        if keyword("implies", aw).is_ok() {
-            let rest = keyword("implies", aw)?.0;
-            let (rest, right) = or_expr(rest)?;
-            left = binary(BinaryOp::Implies, left, right);
-            input = rest;
-        } else {
-            break;
+        let (after_ws, _) = skip_ws(input)?;
+        let matched = operators.iter().find_map(|(token, operator)| {
+            token.consume(after_ws).ok().map(|rest| (rest, *operator))
+        });
+        match matched {
+            Some((rest, operator)) => {
+                let (rest, right) = parse_operand(rest)?;
+                left = binary(operator, left, right);
+                input = rest;
+            }
+            None => break,
         }
     }
     Ok((input, left))
+}
+
+fn implies_expr(input: &str) -> PResult<'_, Expression> {
+    left_associative_binary(input, or_expr, &[(Token::Kw("implies"), BinaryOp::Implies)])
 }
 
 fn or_expr(input: &str) -> PResult<'_, Expression> {
-    let (mut input, mut left) = and_expr(input)?;
-    loop {
-        let (aw, _) = ws(input)?;
-        let op = if keyword("or", aw).is_ok() {
-            Some((BinaryOp::Or, "or"))
-        } else if keyword("xor", aw).is_ok() {
-            Some((BinaryOp::Xor, "xor"))
-        } else {
-            None
-        };
-        match op {
-            Some((bop, word)) => {
-                let rest = keyword(word, aw)?.0;
-                let (rest, right) = and_expr(rest)?;
-                left = binary(bop, left, right);
-                input = rest;
-            }
-            None => break,
-        }
-    }
-    Ok((input, left))
+    left_associative_binary(
+        input,
+        and_expr,
+        &[
+            (Token::Kw("or"), BinaryOp::Or),
+            (Token::Kw("xor"), BinaryOp::Xor),
+        ],
+    )
 }
 
 fn and_expr(input: &str) -> PResult<'_, Expression> {
-    let (mut input, mut left) = membership_expr(input)?;
-    loop {
-        let (aw, _) = ws(input)?;
-        if keyword("and", aw).is_ok() {
-            let rest = keyword("and", aw)?.0;
-            let (rest, right) = membership_expr(rest)?;
-            left = binary(BinaryOp::And, left, right);
-            input = rest;
-        } else {
-            break;
-        }
-    }
-    Ok((input, left))
+    left_associative_binary(input, membership_expr, &[(Token::Kw("and"), BinaryOp::And)])
 }
 
 fn membership_expr(input: &str) -> PResult<'_, Expression> {
-    let (mut input, mut left) = equality_expr(input)?;
-    loop {
-        let (aw, _) = ws(input)?;
-        let op = if keyword("in", aw).is_ok() {
-            Some((BinaryOp::In, "in"))
-        } else if keyword("contains", aw).is_ok() {
-            Some((BinaryOp::Contains, "contains"))
-        } else {
-            None
-        };
-        match op {
-            Some((bop, word)) => {
-                let rest = keyword(word, aw)?.0;
-                let (rest, right) = equality_expr(rest)?;
-                left = binary(bop, left, right);
-                input = rest;
-            }
-            None => break,
-        }
-    }
-    Ok((input, left))
+    left_associative_binary(
+        input,
+        equality_expr,
+        &[
+            (Token::Kw("in"), BinaryOp::In),
+            (Token::Kw("contains"), BinaryOp::Contains),
+        ],
+    )
 }
 
 fn equality_expr(input: &str) -> PResult<'_, Expression> {
-    let (mut input, mut left) = inequality_expr(input)?;
-    loop {
-        let (aw, _) = ws(input)?;
-        // Try two-char operators before one-char.
-        let op = if sym("!=", aw).is_ok() {
-            Some((BinaryOp::NotEq, "!="))
-        } else if sym("!~", aw).is_ok() {
-            Some((BinaryOp::NotEquiv, "!~"))
-        } else if sym("=", aw).is_ok() {
-            Some((BinaryOp::Eq, "="))
-        } else if sym("~", aw).is_ok() {
-            Some((BinaryOp::Equiv, "~"))
-        } else {
-            None
-        };
-        match op {
-            Some((bop, s)) => {
-                let rest = sym(s, aw)?.0;
-                let (rest, right) = inequality_expr(rest)?;
-                left = binary(bop, left, right);
-                input = rest;
-            }
-            None => break,
-        }
-    }
-    Ok((input, left))
+    // Two-char operators are listed before one-char so they match first.
+    left_associative_binary(
+        input,
+        inequality_expr,
+        &[
+            (Token::Sym("!="), BinaryOp::NotEq),
+            (Token::Sym("!~"), BinaryOp::NotEquiv),
+            (Token::Sym("="), BinaryOp::Eq),
+            (Token::Sym("~"), BinaryOp::Equiv),
+        ],
+    )
 }
 
 fn inequality_expr(input: &str) -> PResult<'_, Expression> {
-    let (mut input, mut left) = union_expr(input)?;
-    loop {
-        let (aw, _) = ws(input)?;
-        let op = if sym("<=", aw).is_ok() {
-            Some((BinaryOp::Le, "<="))
-        } else if sym(">=", aw).is_ok() {
-            Some((BinaryOp::Ge, ">="))
-        } else if sym("<", aw).is_ok() {
-            Some((BinaryOp::Lt, "<"))
-        } else if sym(">", aw).is_ok() {
-            Some((BinaryOp::Gt, ">"))
-        } else {
-            None
-        };
-        match op {
-            Some((bop, s)) => {
-                let rest = sym(s, aw)?.0;
-                let (rest, right) = union_expr(rest)?;
-                left = binary(bop, left, right);
-                input = rest;
-            }
-            None => break,
-        }
-    }
-    Ok((input, left))
+    left_associative_binary(
+        input,
+        union_expr,
+        &[
+            (Token::Sym("<="), BinaryOp::Le),
+            (Token::Sym(">="), BinaryOp::Ge),
+            (Token::Sym("<"), BinaryOp::Lt),
+            (Token::Sym(">"), BinaryOp::Gt),
+        ],
+    )
 }
 
 fn union_expr(input: &str) -> PResult<'_, Expression> {
-    let (mut input, mut left) = type_expr(input)?;
-    loop {
-        let (aw, _) = ws(input)?;
-        if sym("|", aw).is_ok() {
-            let rest = sym("|", aw)?.0;
-            let (rest, right) = type_expr(rest)?;
-            left = binary(BinaryOp::Union, left, right);
-            input = rest;
-        } else {
-            break;
-        }
-    }
-    Ok((input, left))
+    left_associative_binary(input, type_expr, &[(Token::Sym("|"), BinaryOp::Union)])
 }
 
 fn type_expr(input: &str) -> PResult<'_, Expression> {
     let (mut input, mut left) = additive_expr(input)?;
     loop {
-        let (aw, _) = ws(input)?;
-        let op = if keyword("is", aw).is_ok() {
+        let (after_ws, _) = skip_ws(input)?;
+        let matched = if keyword("is", after_ws).is_ok() {
             Some((TypeOperator::Is, "is"))
-        } else if keyword("as", aw).is_ok() {
+        } else if keyword("as", after_ws).is_ok() {
             Some((TypeOperator::As, "as"))
         } else {
             None
         };
-        match op {
-            Some((top, word)) => {
-                let rest = keyword(word, aw)?.0;
-                let (rest, ty) = type_specifier(rest)?;
+        match matched {
+            Some((operator, keyword_text)) => {
+                let rest = keyword(keyword_text, after_ws)?.0;
+                let (rest, type_name) = type_specifier(rest)?;
                 left = Expression::TypeOp {
-                    op: top,
+                    op: operator,
                     operand: Box::new(left),
-                    type_specifier: ty,
+                    type_specifier: type_name,
                 };
                 input = rest;
             }
@@ -320,59 +261,31 @@ fn type_expr(input: &str) -> PResult<'_, Expression> {
 }
 
 fn additive_expr(input: &str) -> PResult<'_, Expression> {
-    let (mut input, mut left) = multiplicative_expr(input)?;
-    loop {
-        let (aw, _) = ws(input)?;
-        let op = if sym("+", aw).is_ok() {
-            Some((BinaryOp::Add, "+"))
-        } else if sym("-", aw).is_ok() {
-            Some((BinaryOp::Sub, "-"))
-        } else if sym("&", aw).is_ok() {
-            Some((BinaryOp::Concat, "&"))
-        } else {
-            None
-        };
-        match op {
-            Some((bop, s)) => {
-                let rest = sym(s, aw)?.0;
-                let (rest, right) = multiplicative_expr(rest)?;
-                left = binary(bop, left, right);
-                input = rest;
-            }
-            None => break,
-        }
-    }
-    Ok((input, left))
+    left_associative_binary(
+        input,
+        multiplicative_expr,
+        &[
+            (Token::Sym("+"), BinaryOp::Add),
+            (Token::Sym("-"), BinaryOp::Sub),
+            (Token::Sym("&"), BinaryOp::Concat),
+        ],
+    )
 }
 
 fn multiplicative_expr(input: &str) -> PResult<'_, Expression> {
-    let (mut input, mut left) = polarity_expr(input)?;
-    loop {
-        let (aw, _) = ws(input)?;
-        let op = if sym("*", aw).is_ok() {
-            Some((BinaryOp::Mul, Token::Sym("*")))
-        } else if sym("/", aw).is_ok() {
-            Some((BinaryOp::Div, Token::Sym("/")))
-        } else if keyword("div", aw).is_ok() {
-            Some((BinaryOp::IntDiv, Token::Kw("div")))
-        } else if keyword("mod", aw).is_ok() {
-            Some((BinaryOp::Mod, Token::Kw("mod")))
-        } else {
-            None
-        };
-        match op {
-            Some((bop, tok)) => {
-                let rest = tok.consume(aw)?;
-                let (rest, right) = polarity_expr(rest)?;
-                left = binary(bop, left, right);
-                input = rest;
-            }
-            None => break,
-        }
-    }
-    Ok((input, left))
+    left_associative_binary(
+        input,
+        polarity_expr,
+        &[
+            (Token::Sym("*"), BinaryOp::Mul),
+            (Token::Sym("/"), BinaryOp::Div),
+            (Token::Kw("div"), BinaryOp::IntDiv),
+            (Token::Kw("mod"), BinaryOp::Mod),
+        ],
+    )
 }
 
+/// A matchable operator token: either a plain symbol or a word-bounded keyword.
 enum Token {
     Sym(&'static str),
     Kw(&'static str),
@@ -381,15 +294,15 @@ enum Token {
 impl Token {
     fn consume<'a>(&self, input: &'a str) -> Result<&'a str, nom::Err<Error<&'a str>>> {
         match self {
-            Token::Sym(s) => Ok(sym(s, input)?.0),
-            Token::Kw(k) => Ok(keyword(k, input)?.0),
+            Token::Sym(symbol) => Ok(sym(symbol, input)?.0),
+            Token::Kw(word) => Ok(keyword(word, input)?.0),
         }
     }
 }
 
 fn polarity_expr(input: &str) -> PResult<'_, Expression> {
-    let (aw, _) = ws(input)?;
-    if let Ok((rest, _)) = sym("-", aw) {
+    let (after_ws, _) = skip_ws(input)?;
+    if let Ok((rest, _)) = sym("-", after_ws) {
         let (rest, operand) = polarity_expr(rest)?;
         return Ok((
             rest,
@@ -399,7 +312,7 @@ fn polarity_expr(input: &str) -> PResult<'_, Expression> {
             },
         ));
     }
-    if let Ok((rest, _)) = sym("+", aw) {
+    if let Ok((rest, _)) = sym("+", after_ws) {
         let (rest, operand) = polarity_expr(rest)?;
         return Ok((
             rest,
@@ -415,16 +328,16 @@ fn polarity_expr(input: &str) -> PResult<'_, Expression> {
 fn postfix_expr(input: &str) -> PResult<'_, Expression> {
     let (mut input, mut left) = term(input)?;
     loop {
-        let (aw, _) = ws(input)?;
-        if let Ok((rest, _)) = sym(".", aw) {
-            let (rest, node) = invocation_after_dot(rest, left)?;
-            left = node;
+        let (after_ws, _) = skip_ws(input)?;
+        if let Ok((rest, _)) = sym(".", after_ws) {
+            let (rest, invocation) = invocation_after_dot(rest, left)?;
+            left = invocation;
             input = rest;
             continue;
         }
-        if let Ok((rest, _)) = sym("[", aw) {
+        if let Ok((rest, _)) = sym("[", after_ws) {
             let (rest, index) = expression(rest)?;
-            let (rest, _) = ws(rest)?;
+            let (rest, _) = skip_ws(rest)?;
             let (rest, _) = sym("]", rest)?;
             left = Expression::Indexer {
                 base: Box::new(left),
@@ -442,10 +355,10 @@ fn postfix_expr(input: &str) -> PResult<'_, Expression> {
 /// (method call), attached to `base`.
 fn invocation_after_dot(input: &str, base: Expression) -> PResult<'_, Expression> {
     let (input, name) = identifier(input)?;
-    let (aw, _) = ws(input)?;
-    if let Ok((rest, _)) = sym("(", aw) {
+    let (after_ws, _) = skip_ws(input)?;
+    if let Ok((rest, _)) = sym("(", after_ws) {
         let (rest, args) = arg_list(rest)?;
-        let (rest, _) = ws(rest)?;
+        let (rest, _) = skip_ws(rest)?;
         let (rest, _) = sym(")", rest)?;
         Ok((
             rest,
@@ -469,15 +382,15 @@ fn invocation_after_dot(input: &str, base: Expression) -> PResult<'_, Expression
 /// Parse a comma-separated, possibly empty argument list (the closing `)` is
 /// consumed by the caller).
 fn arg_list(input: &str) -> PResult<'_, Vec<Expression>> {
-    let (aw, _) = ws(input)?;
-    if aw.starts_with(')') {
+    let (after_ws, _) = skip_ws(input)?;
+    if after_ws.starts_with(')') {
         return Ok((input, Vec::new()));
     }
     let (mut input, first) = expression(input)?;
     let mut args = vec![first];
     loop {
-        let (aw, _) = ws(input)?;
-        if let Ok((rest, _)) = sym(",", aw) {
+        let (after_ws, _) = skip_ws(input)?;
+        if let Ok((rest, _)) = sym(",", after_ws) {
             let (rest, arg) = expression(rest)?;
             args.push(arg);
             input = rest;
@@ -493,19 +406,19 @@ fn arg_list(input: &str) -> PResult<'_, Vec<Expression>> {
 // ---------------------------------------------------------------------------
 
 fn term(input: &str) -> PResult<'_, Expression> {
-    let (input, _) = ws(input)?;
+    let (input, _) = skip_ws(input)?;
 
     // Parenthesized expression.
     if let Ok((rest, _)) = sym("(", input) {
         let (rest, expr) = expression(rest)?;
-        let (rest, _) = ws(rest)?;
+        let (rest, _) = skip_ws(rest)?;
         let (rest, _) = sym(")", rest)?;
         return Ok((rest, expr));
     }
 
     // Empty collection literal `{}` (whitespace allowed between braces).
     if let Ok((rest, _)) = sym("{", input) {
-        let (rest, _) = ws(rest)?;
+        let (rest, _) = skip_ws(rest)?;
         let (rest, _) = sym("}", rest)?;
         return Ok((rest, Expression::Empty));
     }
@@ -536,8 +449,8 @@ fn term(input: &str) -> PResult<'_, Expression> {
 
     // String literal.
     if input.starts_with('\'') {
-        let (rest, s) = string_literal(input)?;
-        return Ok((rest, Expression::String(s)));
+        let (rest, text) = string_literal(input)?;
+        return Ok((rest, Expression::String(text)));
     }
 
     // Number or quantity literal.
@@ -554,11 +467,11 @@ fn term(input: &str) -> PResult<'_, Expression> {
     }
 
     // Identifier, optionally a bare function call `name(args)`.
-    let (after, name) = identifier(input)?;
-    let (aw, _) = ws(after)?;
-    if let Ok((rest, _)) = sym("(", aw) {
+    let (after_ident, name) = identifier(input)?;
+    let (after_ws, _) = skip_ws(after_ident)?;
+    if let Ok((rest, _)) = sym("(", after_ws) {
         let (rest, args) = arg_list(rest)?;
-        let (rest, _) = ws(rest)?;
+        let (rest, _) = skip_ws(rest)?;
         let (rest, _) = sym(")", rest)?;
         return Ok((
             rest,
@@ -569,13 +482,13 @@ fn term(input: &str) -> PResult<'_, Expression> {
             },
         ));
     }
-    Ok((after, Expression::Identifier(name)))
+    Ok((after_ident, Expression::Identifier(name)))
 }
 
 fn external_constant(input: &str) -> PResult<'_, Expression> {
     if input.starts_with('\'') {
-        let (rest, s) = string_literal(input)?;
-        Ok((rest, Expression::Variable(s)))
+        let (rest, name) = string_literal(input)?;
+        Ok((rest, Expression::Variable(name)))
     } else {
         let (rest, name) = identifier(input)?;
         Ok((rest, Expression::Variable(name)))
@@ -603,28 +516,28 @@ const CALENDAR_UNITS: &[&str] = &[
 ];
 
 fn number_or_quantity(input: &str) -> PResult<'_, Expression> {
-    let (input, (num_expr, num_text)) = number(input)?;
+    let (input, (number_expr, number_text)) = number(input)?;
 
     // Attempt a unit to form a quantity. A UCUM unit is a quoted string; a
     // calendar unit is one of the reserved keywords.
-    let (aw, _) = ws(input)?;
-    if aw.starts_with('\'') {
-        let (rest, unit) = string_literal(aw)?;
+    let (after_ws, _) = skip_ws(input)?;
+    if after_ws.starts_with('\'') {
+        let (rest, unit) = string_literal(after_ws)?;
         return Ok((
             rest,
             Expression::Quantity {
-                value: num_text,
+                value: number_text,
                 unit,
                 ucum: true,
             },
         ));
     }
     for unit in CALENDAR_UNITS {
-        if let Ok((rest, _)) = keyword(unit, aw) {
+        if let Ok((rest, _)) = keyword(unit, after_ws) {
             return Ok((
                 rest,
                 Expression::Quantity {
-                    value: num_text,
+                    value: number_text,
                     unit: (*unit).to_string(),
                     ucum: false,
                 },
@@ -632,7 +545,7 @@ fn number_or_quantity(input: &str) -> PResult<'_, Expression> {
         }
     }
 
-    Ok((input, num_expr))
+    Ok((input, number_expr))
 }
 
 /// Parse an unsigned number, returning the AST node and its exact source text.
@@ -654,14 +567,14 @@ fn number(input: &str) -> PResult<'_, (Expression, String)> {
             .unwrap_or(after_dot.len());
         if frac_end > 0 {
             let text = format!("{int_part}.{}", &after_dot[..frac_end]);
-            let rest2 = &after_dot[frac_end..];
-            return Ok((rest2, (Expression::Decimal(text.clone()), text)));
+            let after_fraction = &after_dot[frac_end..];
+            return Ok((after_fraction, (Expression::Decimal(text.clone()), text)));
         }
     }
 
     let text = int_part.to_string();
     match int_part.parse::<i64>() {
-        Ok(v) => Ok((rest, (Expression::Integer(v), text))),
+        Ok(value) => Ok((rest, (Expression::Integer(value), text))),
         Err(_) => Ok((rest, (Expression::Decimal(text.clone()), text))),
     }
 }
@@ -671,41 +584,41 @@ fn number(input: &str) -> PResult<'_, (Expression, String)> {
 fn string_literal(input: &str) -> PResult<'_, String> {
     let bytes = input.as_bytes();
     debug_assert_eq!(bytes.first(), Some(&b'\''));
-    let mut out = String::new();
+    let mut decoded = String::new();
     let mut chars = input[1..].char_indices();
     while let Some((_, c)) = chars.next() {
         match c {
             '\'' => {
                 // Compute the remaining slice after the closing quote.
                 let consumed = input.len() - chars.as_str().len();
-                return Ok((&input[consumed..], out));
+                return Ok((&input[consumed..], decoded));
             }
             '\\' => {
-                let (_, esc) = chars.next().ok_or_else(|| fail(input))?;
-                match esc {
-                    '\'' => out.push('\''),
-                    '"' => out.push('"'),
-                    '`' => out.push('`'),
-                    '/' => out.push('/'),
-                    '\\' => out.push('\\'),
-                    'r' => out.push('\r'),
-                    'n' => out.push('\n'),
-                    't' => out.push('\t'),
-                    'f' => out.push('\u{000C}'),
+                let (_, escape) = chars.next().ok_or_else(|| fail(input))?;
+                match escape {
+                    '\'' => decoded.push('\''),
+                    '"' => decoded.push('"'),
+                    '`' => decoded.push('`'),
+                    '/' => decoded.push('/'),
+                    '\\' => decoded.push('\\'),
+                    'r' => decoded.push('\r'),
+                    'n' => decoded.push('\n'),
+                    't' => decoded.push('\t'),
+                    'f' => decoded.push('\u{000C}'),
                     'u' => {
                         let mut hex = String::new();
                         for _ in 0..4 {
-                            let (_, h) = chars.next().ok_or_else(|| fail(input))?;
-                            hex.push(h);
+                            let (_, hex_digit) = chars.next().ok_or_else(|| fail(input))?;
+                            hex.push(hex_digit);
                         }
                         let code = u32::from_str_radix(&hex, 16).map_err(|_| fail(input))?;
-                        let ch = char::from_u32(code).ok_or_else(|| fail(input))?;
-                        out.push(ch);
+                        let decoded_char = char::from_u32(code).ok_or_else(|| fail(input))?;
+                        decoded.push(decoded_char);
                     }
                     _ => return Err(fail(input)),
                 }
             }
-            other => out.push(other),
+            other => decoded.push(other),
         }
     }
     // Reached end of input without a closing quote.
@@ -716,79 +629,79 @@ fn string_literal(input: &str) -> PResult<'_, String> {
 /// time) is stripped; the remaining textual form is stored for later semantic
 /// parsing.
 fn datetime_literal(input: &str) -> PResult<'_, Expression> {
-    let rest = &input[1..]; // drop '@'
+    let after_at = &input[1..]; // drop '@'
 
     // Time literal: `@T...`
-    if let Some(after_t) = rest.strip_prefix('T') {
-        let (rest2, time) = take_time(after_t)?;
+    if let Some(after_t) = after_at.strip_prefix('T') {
+        let (remainder, time) = take_time(after_t)?;
         if time.is_empty() {
             return Err(fail(input));
         }
-        return Ok((rest2, Expression::Time(time.to_string())));
+        return Ok((remainder, Expression::Time(time.to_string())));
     }
 
     // Date, optionally extended to a date-time with `T`.
-    let (rest, date) = take_date(rest)?;
+    let (after_date, date) = take_date(after_at)?;
     if date.is_empty() {
         return Err(fail(input));
     }
-    if let Some(after_t) = rest.strip_prefix('T') {
-        let (rest2, time) = take_time(after_t)?;
+    if let Some(after_t) = after_date.strip_prefix('T') {
+        let (remainder, time) = take_time(after_t)?;
         let mut text = String::with_capacity(date.len() + 1 + time.len());
         text.push_str(date);
         text.push('T');
         text.push_str(time);
-        return Ok((rest2, Expression::DateTime(text)));
+        return Ok((remainder, Expression::DateTime(text)));
     }
-    Ok((rest, Expression::Date(date.to_string())))
+    Ok((after_date, Expression::Date(date.to_string())))
 }
 
 /// Take the date portion `YYYY(-MM(-DD)?)?` and return it with the remainder.
 fn take_date(input: &str) -> PResult<'_, &str> {
-    let end = input
+    let date_end = input
         .find(|c: char| !(c.is_ascii_digit() || c == '-'))
         .unwrap_or(input.len());
-    Ok((&input[end..], &input[..end]))
+    Ok((&input[date_end..], &input[..date_end]))
 }
 
 /// Take the time portion `HH(:MM(:SS(.fff)?)?)?` with optional timezone
 /// (`Z` or `±HH:MM`) and return it with the remainder.
 fn take_time(input: &str) -> PResult<'_, &str> {
     // Time digits, colons, and a fractional dot.
-    let mut end = input
+    let mut time_end = input
         .find(|c: char| !(c.is_ascii_digit() || c == ':' || c == '.'))
         .unwrap_or(input.len());
     // Timezone offset.
-    let after = &input[end..];
-    if let Some(tz) = after.strip_prefix('Z') {
-        end = input.len() - tz.len();
-    } else if after.starts_with('+') || after.starts_with('-') {
-        let tz_end = after[1..]
+    let after_time = &input[time_end..];
+    if let Some(after_z) = after_time.strip_prefix('Z') {
+        time_end = input.len() - after_z.len();
+    } else if after_time.starts_with('+') || after_time.starts_with('-') {
+        let offset_end = after_time[1..]
             .find(|c: char| !(c.is_ascii_digit() || c == ':'))
-            .map(|p| p + 1)
-            .unwrap_or(after.len());
-        end += tz_end;
+            .map(|offset| offset + 1)
+            .unwrap_or(after_time.len());
+        time_end += offset_end;
     }
-    Ok((&input[end..], &input[..end]))
+    Ok((&input[time_end..], &input[..time_end]))
 }
 
 /// Parse a possibly-qualified type name, e.g. `System.Boolean`.
 fn type_specifier(input: &str) -> PResult<'_, String> {
-    let (mut input, first) = identifier(input)?;
-    let mut out = first;
+    let (mut input, first_part) = identifier(input)?;
+    let mut qualified_name = first_part;
     loop {
-        let (aw, _) = ws(input)?;
-        if let Some(after_dot) = aw.strip_prefix('.')
-            && let Ok((rest, part)) = identifier(after_dot)
+        let (after_ws, _) = skip_ws(input)?;
+        if let Some(after_dot) = after_ws.strip_prefix('.')
+            && let Ok((rest, next_part)) = identifier(after_dot)
         {
-            out.push('.');
-            out.push_str(&part);
+            qualified_name.push('.');
+            qualified_name.push_str(&next_part);
             input = rest;
             continue;
         }
         break;
     }
-    Ok((input, out))
+    Ok((input, qualified_name))
 }
 
 fn binary(op: BinaryOp, left: Expression, right: Expression) -> Expression {

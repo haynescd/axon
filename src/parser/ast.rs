@@ -133,13 +133,3 @@ pub enum Expression {
         type_specifier: String,
     },
 }
-
-impl Expression {
-    /// Convenience constructor for a boxed [`Expression::Path`].
-    pub fn path(base: Expression, field: impl Into<String>) -> Expression {
-        Expression::Path {
-            base: Box::new(base),
-            field: field.into(),
-        }
-    }
-}

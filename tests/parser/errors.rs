@@ -45,3 +45,9 @@ fn rejects_empty_input() {
 fn rejects_unclosed_paren() {
     assert!(parse("(1 + 2").is_err());
 }
+
+#[test]
+fn rejects_empty_backtick_identifier() {
+    assert!(parse("``").is_err());
+    assert!(parse("Patient.``").is_err());
+}
