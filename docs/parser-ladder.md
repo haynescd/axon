@@ -3,10 +3,10 @@
 A reference for axon's parser, [`src/parser/mod.rs`](../src/parser/mod.rs).
 
 The parser is built with [`nom`] combinators. Each rung of the ladder is **one
-function**: it parses the rung *below* it as its operand, then folds its own
-operators with a single `fold_many0` — so calling down the ladder means climbing
-to tighter-binding operators, and the returned tree's shape *is* the precedence.
-No separate precedence pass exists.
+function**: it parses the rung *below* it as its operand, then collects and folds
+its own operators — so calling down the ladder means climbing to tighter-binding
+operators, and the returned tree's shape *is* the precedence. No separate
+precedence pass exists.
 
 Read top to bottom: `implies` binds loosest, `term` (the leaves) binds tightest.
 
@@ -52,27 +52,28 @@ tighter in binding.
 
 ### The shared template (every binary tier but `type_expr`)
 
-Each binary tier is the same shape — one `fold_many0`. The real code factors it
-into a `binary_tier(input, operand, operator)` helper; a tier just supplies its
+Each binary tier is the same shape — `many0` collects the operator/operand tail,
+then a left fold builds the tree. The real code factors it into a
+`binary_tier(input, operand, operator)` helper; a tier just supplies its
 next-tighter `operand` parser and an `operator` parser that yields the
 `BinaryOp` directly (e.g. `value(BinaryOp::Or, kw("or"))`):
 
 ```rust
 fn binary_tier(input, operand, operator) -> PResult<Expression> {
-    let (input, first) = operand(input)?;                 // 1. higher-precedence operand
-    fold_many0(
-        pair(operator, operand),                          // 2. operator, then another operand
-        move || first.clone(),                            // 3. seed the left side
-        |left, (op, right)| binary(op, left, right),      // 4. fold left-associatively
-    )
-    .parse(input)
+    let (input, first) = operand(input)?;                  // 1. higher-precedence operand
+    let (input, tail) = many0(pair(operator, operand))     // 2. operator, then another operand
+        .parse(input)?;
+    let expr = tail.into_iter()
+        .fold(first, |left, (op, right)| binary(op, left, right)); // 3. fold left-associatively
+    Ok((input, expr))
 }
 ```
 
 - **Tighter operators are grabbed by `operand` in steps 1 and 2**, so they land
   deeper in the tree. That is precedence.
-- **`fold_many0` is the left-associative loop** (`a - b - c` → `(a - b) - c`).
-- When `operator` stops matching, `fold_many0` returns the accumulated `left`.
+- **The left fold is left-associative** (`a - b - c` → `(a - b) - c`).
+- Folding onto `first` by move (rather than a `fold_many0` seed closure) avoids
+  cloning the growing left subtree at every tier.
 
 ### The three template-breakers
 

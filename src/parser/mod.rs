@@ -18,7 +18,7 @@ use nom::{
     bytes::complete::{tag, take_till, take_until, take_while, take_while1},
     character::complete::{char, digit1, multispace1, satisfy},
     combinator::{all_consuming, cut, map, opt, recognize, value},
-    multi::{fold_many0, many0_count, separated_list0},
+    multi::{many0, many0_count, separated_list0},
     sequence::{delimited, pair, preceded, terminated},
 };
 
@@ -75,13 +75,15 @@ pub fn parse(input: &str) -> Result<Expression, AxonError> {
     match all_consuming(terminated(expression, skip_ws)).parse(input) {
         Ok((_rest, expr)) => Ok(expr),
         Err(nom::Err::Error(e)) | Err(nom::Err::Failure(e)) => {
-            let message = if e.code == ErrorKind::TooLarge {
-                "maximum expression nesting depth exceeded".to_string()
-            } else {
-                format!("unexpected {:?}", e.code)
+            // Map to FHIRPath-meaningful text rather than exposing nom's internal
+            // `ErrorKind` names; the `remaining` field carries the location.
+            let message = match e.code {
+                ErrorKind::TooLarge => "maximum expression nesting depth exceeded",
+                _ if e.input.is_empty() => "unexpected end of input",
+                _ => "invalid syntax",
             };
             Err(AxonError::Parse {
-                message,
+                message: message.to_string(),
                 remaining: e.input.to_string(),
             })
         }
@@ -162,10 +164,12 @@ fn identifier(input: &str) -> PResult<'_, String> {
 // ---------------------------------------------------------------------------
 // Precedence ladder (lowest to highest binding)
 //
-// Each binary tier is one `fold_many0`: parse an operand, then fold this tier's
-// operator-and-operand pairs left-associatively. `binary_tier` captures that
-// shared shape; each tier supplies its operand parser and an operator parser
-// that yields the `BinaryOp` directly.
+// Each binary tier parses an operand, then collects this tier's
+// operator-and-operand pairs and folds them left-associatively onto that first
+// operand. `binary_tier` captures that shared shape; each tier supplies its
+// operand parser and an operator parser that yields the `BinaryOp` directly.
+// (Folding the collected tail onto `first` by move avoids cloning the growing
+// left subtree at every tier, which a `fold_many0` seed closure would do.)
 // ---------------------------------------------------------------------------
 
 fn expression(input: &str) -> PResult<'_, Expression> {
@@ -178,12 +182,11 @@ fn binary_tier<'a>(
     operator: fn(&str) -> PResult<'_, BinaryOp>,
 ) -> PResult<'a, Expression> {
     let (input, first) = operand(input)?;
-    fold_many0(
-        pair(operator, operand),
-        move || first.clone(),
-        |left, (op, right)| binary(op, left, right),
-    )
-    .parse(input)
+    let (input, tail) = many0(pair(operator, operand)).parse(input)?;
+    let expr = tail
+        .into_iter()
+        .fold(first, |left, (op, right)| binary(op, left, right));
+    Ok((input, expr))
 }
 
 fn implies_expr(input: &str) -> PResult<'_, Expression> {
@@ -257,19 +260,19 @@ fn union_op(input: &str) -> PResult<'_, BinaryOp> {
 }
 
 /// `is` / `as` differ from the other tiers: the right operand is a type name,
-/// not an expression, so this is its own `fold_many0`.
+/// not an expression, so this collects and folds its own tail rather than
+/// reusing `binary_tier`.
 fn type_expr(input: &str) -> PResult<'_, Expression> {
     let (input, first) = additive_expr(input)?;
-    fold_many0(
-        pair(type_op, type_specifier),
-        move || first.clone(),
-        |operand, (op, type_specifier)| Expression::TypeOp {
+    let (input, tail) = many0(pair(type_op, type_specifier)).parse(input)?;
+    let expr = tail
+        .into_iter()
+        .fold(first, |operand, (op, type_specifier)| Expression::TypeOp {
             op,
             operand: Box::new(operand),
             type_specifier,
-        },
-    )
-    .parse(input)
+        });
+    Ok((input, expr))
 }
 fn type_op(input: &str) -> PResult<'_, TypeOperator> {
     alt((
@@ -338,12 +341,9 @@ enum Postfix {
 
 fn postfix_expr(input: &str) -> PResult<'_, Expression> {
     let (input, base) = term(input)?;
-    fold_many0(
-        alt((dot_invocation, indexer)),
-        move || base.clone(),
-        apply_postfix,
-    )
-    .parse(input)
+    let (input, postfixes) = many0(alt((dot_invocation, indexer))).parse(input)?;
+    let expr = postfixes.into_iter().fold(base, apply_postfix);
+    Ok((input, expr))
 }
 
 /// Parse `.field` or `.name(args)` following a base expression.
