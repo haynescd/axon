@@ -51,3 +51,9 @@ fn rejects_empty_backtick_identifier() {
     assert!(parse("``").is_err());
     assert!(parse("Patient.``").is_err());
 }
+
+#[test]
+fn rejects_integer_literal_overflowing_i64() {
+    // Out of i64 range: an error, not a silent reclassification to Decimal.
+    assert!(parse("99999999999999999999").is_err());
+}

@@ -21,3 +21,5 @@ mod navigation;
 mod operators;
 #[path = "parser/precedence.rs"]
 mod precedence;
+#[path = "parser/recursion.rs"]
+mod recursion;

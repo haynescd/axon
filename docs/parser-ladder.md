@@ -2,16 +2,17 @@
 
 A reference for axon's parser, [`src/parser/mod.rs`](../src/parser/mod.rs).
 
-Each rung of the ladder is **one function** in the parser. A function parses the
-rung *below* it as its operand, then folds its own operators in a loop — so
-calling down the ladder means climbing to tighter-binding operators, and the
-returned tree's shape *is* the precedence. No separate precedence pass exists.
+The parser is built with [`nom`] combinators. Each rung of the ladder is **one
+function**: it parses the rung *below* it as its operand, then folds its own
+operators with a single `fold_many0` — so calling down the ladder means climbing
+to tighter-binding operators, and the returned tree's shape *is* the precedence.
+No separate precedence pass exists.
 
 Read top to bottom: `implies` binds loosest, `term` (the leaves) binds tightest.
 
 ## The ladder
 
-```
+```text
 expression                                          binds LOOSEST
 └─ implies_expr          implies
    └─ or_expr            or  xor
@@ -49,35 +50,29 @@ tighter in binding.
 | 12 | `postfix_expr` | `.field` `.fn()` `[ ]` | postfix | `Patient.name.first()[0]` | builds `Path` / `Function` / `Indexer` nodes, left to right |
 | 13 | `term` | `42` `'official'` `@2019` `2 'mg'` `true` `{}` `%context` `$this` `(…)` | **leaf** | tried in order (see below) | the tightest-binding level |
 
-### The shared template (rungs 01–10)
+### The shared template (every binary tier but `type_expr`)
 
-Every binary tier is the same shape — this *is* precedence climbing:
+Each binary tier is the same shape — one `fold_many0`. The real code factors it
+into a `binary_tier(input, operand, operator)` helper; a tier just supplies its
+next-tighter `operand` parser and an `operator` parser that yields the
+`BinaryOp` directly (e.g. `value(BinaryOp::Or, kw("or"))`):
 
 ```rust
-fn LEVEL(input) -> PResult<Expression> {
-    let (mut input, mut left) = NEXT_TIGHTER_LEVEL(input)?;   // 1. higher-precedence operand
-    loop {
-        let (aw, _) = ws(input)?;
-        match match_one_of_my_operators(aw) {                 // 2. is the next token mine?
-            Some(op) => {
-                let rest = consume(op, aw)?;
-                let (rest, right) = NEXT_TIGHTER_LEVEL(rest)?; // 3. RHS is higher-precedence too
-                left = binary(op, left, right);                // 4. fold left-associatively
-                input = rest;
-            }
-            None => break,                                     // 5. not mine → hand back up
-        }
-    }
-    Ok((input, left))
+fn binary_tier(input, operand, operator) -> PResult<Expression> {
+    let (input, first) = operand(input)?;                 // 1. higher-precedence operand
+    fold_many0(
+        pair(operator, operand),                          // 2. operator, then another operand
+        move || first.clone(),                            // 3. seed the left side
+        |left, (op, right)| binary(op, left, right),      // 4. fold left-associatively
+    )
+    .parse(input)
 }
 ```
 
-- **Tighter operators are grabbed by the recursion in steps 1 and 3**, so they
-  land deeper in the tree. That is precedence.
-- **The loop makes each tier left-associative** (`a - b - c` → `(a - b) - c`).
-- On a *miss* (step 5) the level returns `left` paired with the input from
-  *before* the whitespace skip, so a failed operator probe never destructively
-  eats whitespace.
+- **Tighter operators are grabbed by `operand` in steps 1 and 2**, so they land
+  deeper in the tree. That is precedence.
+- **`fold_many0` is the left-associative loop** (`a - b - c` → `(a - b) - c`).
+- When `operator` stops matching, `fold_many0` returns the accumulated `left`.
 
 ### The three template-breakers
 
@@ -134,12 +129,18 @@ but that is a runtime error, not a parse error, so it parses fine.)
 
 | Helper | Job |
 |--------|-----|
-| `ws` | Skip whitespace **and** comments (`// line`, `/* block */`); errors on an unterminated block comment. |
-| `sym` | Match a literal symbol (no word boundary); callers try longer symbols first (`<=` before `<`). |
-| `keyword` | Match a word **and** verify the next char isn't an identifier char (so `modem` ≠ `mod` + `em`). |
-| `identifier` | A plain `[A-Za-z_][A-Za-z0-9_]*` word, or a `` `backtick-delimited` `` one. |
+| `skip_ws` | Skip whitespace **and** comments — `multispace1` plus `// line` and `/* block */`; an unterminated `/*` is a hard error (`cut`). |
+| `ws(inner)` | Lexeme wrapper: skip leading whitespace/comments, then run `inner`. Replaces repeated `preceded(skip_ws, …)`. |
+| `kw` | Match a keyword **and** verify the next char isn't an identifier char (so `modem` ≠ `mod` + `em`). |
+| `identifier` | A plain `[A-Za-z_][A-Za-z0-9_]*` word (via `recognize`), or a `` `backtick-delimited` `` one. |
+
+A depth guard (`DepthGuard` at `polarity_expr`, the point every descent passes
+through) caps nesting so deeply nested input fails as an `AxonError::Parse`
+rather than overflowing the stack.
 
 ---
 
 *See [`docs/plan.md`](plan.md) for the overall build plan, and
 [`src/parser/mod.rs`](../src/parser/mod.rs) for the implementation.*
+
+[`nom`]: https://docs.rs/nom

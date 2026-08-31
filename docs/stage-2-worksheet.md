@@ -394,4 +394,3 @@ FHIRPath works" becomes a number.
 
 When you hit something the worksheet doesn't cover, or want a concept explained
 before you attempt it, ask — I can explain without writing the solution for you.
-```

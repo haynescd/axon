@@ -1,8 +1,10 @@
 use std::fmt;
 
 /// Errors produced by Axon. Stage 1 only produces parse errors; evaluation
-/// errors will extend this enum in later stages.
+/// errors will extend this enum in later stages, so it is `#[non_exhaustive]`:
+/// downstream matches must include a wildcard arm.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum AxonError {
     /// The expression could not be parsed. Carries a human-readable message and
     /// the remaining (unconsumed) input at the point of failure.

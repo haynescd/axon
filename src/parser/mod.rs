@@ -1,45 +1,95 @@
-//! A hand-written recursive-descent / precedence-climbing parser for FHIRPath.
+//! A FHIRPath parser built with [`nom`] combinators.
 //!
-//! The public entry point is [`parse`], which parses a complete expression and
-//! rejects any trailing input. Parsing is done directly on `&str` slices
-//! returning [`nom::IResult`] so the grammar reads top-down; only `nom`'s error
-//! types are used, not its combinators, which keeps the precedence ladder
-//! explicit and easy to audit.
+//! Whitespace/comments, identifiers, numbers, the postfix chain, the precedence
+//! ladder, argument lists, and the entry point are all assembled from nom
+//! combinators. Only string-escape decoding and the date/time literal grammar
+//! stay hand-written as `IResult` parsers, where the character-level branching
+//! reads more clearly than combinators. The public entry point is [`parse`],
+//! which requires all input to be consumed.
 
 pub mod ast;
 
 use crate::error::AxonError;
 use ast::{BinaryOp, Expression, TypeOperator, UnaryOp};
-use nom::IResult;
 use nom::error::{Error, ErrorKind};
+use nom::{
+    IResult, Parser,
+    branch::alt,
+    bytes::complete::{tag, take_till, take_until, take_while, take_while1},
+    character::complete::{char, digit1, multispace1, satisfy},
+    combinator::{all_consuming, cut, map, opt, recognize, value},
+    multi::{fold_many0, many0_count, separated_list0},
+    sequence::{delimited, pair, preceded, terminated},
+};
+
+use std::cell::Cell;
 
 type PResult<'a, T> = IResult<&'a str, T>;
+
+/// Maximum expression nesting depth. Deeply nested input (parenthesized groups,
+/// argument lists, indexers, unary chains) recurses; without a cap that would
+/// overflow the native stack and abort the process. This bounds it so such
+/// input fails recoverably as an [`AxonError::Parse`] instead.
+///
+/// Kept conservative: one nesting level costs ~20 combinator frames through the
+/// precedence ladder, so this must reach the limit within the smallest stack we
+/// support (a 2 MiB thread). Still far beyond any real FHIRPath expression.
+const MAX_RECURSION_DEPTH: usize = 64;
+
+thread_local! {
+    static DEPTH: Cell<usize> = const { Cell::new(0) };
+}
+
+/// RAII depth counter. Constructed at each recursive descent (see
+/// [`polarity_expr`], the single point every descent passes through); the
+/// counter is decremented on drop, so it unwinds on both success and the
+/// `?`-error path.
+struct DepthGuard;
+
+impl DepthGuard {
+    fn enter(input: &str) -> Result<DepthGuard, nom::Err<Error<&str>>> {
+        DEPTH.with(|depth| {
+            let next = depth.get() + 1;
+            if next > MAX_RECURSION_DEPTH {
+                Err(nom::Err::Failure(Error::new(input, ErrorKind::TooLarge)))
+            } else {
+                depth.set(next);
+                Ok(DepthGuard)
+            }
+        })
+    }
+}
+
+impl Drop for DepthGuard {
+    fn drop(&mut self) {
+        DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
+    }
+}
 
 /// Parse a complete FHIRPath expression, requiring all input to be consumed
 /// (aside from surrounding whitespace and comments).
 ///
 /// Returns [`AxonError::Parse`] on any syntax error.
 pub fn parse(input: &str) -> Result<Expression, AxonError> {
-    match complete_expression(input) {
+    DEPTH.with(|depth| depth.set(0));
+    match all_consuming(terminated(expression, skip_ws)).parse(input) {
         Ok((_rest, expr)) => Ok(expr),
-        Err(nom::Err::Error(e)) | Err(nom::Err::Failure(e)) => Err(AxonError::Parse {
-            message: format!("unexpected {:?}", e.code),
-            remaining: e.input.to_string(),
-        }),
+        Err(nom::Err::Error(e)) | Err(nom::Err::Failure(e)) => {
+            let message = if e.code == ErrorKind::TooLarge {
+                "maximum expression nesting depth exceeded".to_string()
+            } else {
+                format!("unexpected {:?}", e.code)
+            };
+            Err(AxonError::Parse {
+                message,
+                remaining: e.input.to_string(),
+            })
+        }
         Err(nom::Err::Incomplete(_)) => Err(AxonError::Parse {
             message: "incomplete input".to_string(),
             remaining: String::new(),
         }),
     }
-}
-
-fn complete_expression(input: &str) -> PResult<'_, Expression> {
-    let (input, expr) = expression(input)?;
-    let (input, _) = skip_ws(input)?;
-    if !input.is_empty() {
-        return Err(fail(input));
-    }
-    Ok((input, expr))
 }
 
 // ---------------------------------------------------------------------------
@@ -50,53 +100,33 @@ fn fail(input: &str) -> nom::Err<Error<&str>> {
     nom::Err::Error(Error::new(input, ErrorKind::Fail))
 }
 
-/// Consume whitespace and comments (`// line` and `/* block */`). Returns an
-/// error on an unterminated block comment.
+/// Consume whitespace and comments (`// line` and `/* block */`). `multispace1`
+/// matches exactly FHIRPath's whitespace (` \t\r\n`). An unterminated block
+/// comment is a hard error: `cut` turns the missing `*/` into a `Failure` that
+/// propagates past the surrounding `many0_count`/`alt`.
 fn skip_ws(input: &str) -> PResult<'_, ()> {
-    let mut remaining = input;
-    loop {
-        let trimmed = remaining.trim_start_matches([' ', '\t', '\r', '\n']);
-        if let Some(after_slashes) = trimmed.strip_prefix("//") {
-            remaining = match after_slashes.find(['\n', '\r']) {
-                Some(newline) => &after_slashes[newline..],
-                None => "",
-            };
-            continue;
-        }
-        if let Some(after_open) = trimmed.strip_prefix("/*") {
-            match after_open.find("*/") {
-                Some(close) => {
-                    remaining = &after_open[close + 2..];
-                    continue;
-                }
-                None => return Err(fail(input)),
-            }
-        }
-        remaining = trimmed;
-        break;
-    }
-    Ok((remaining, ()))
+    value(
+        (),
+        many0_count(alt((multispace1, line_comment, block_comment))),
+    )
+    .parse(input)
 }
 
-/// Match a literal symbol (no word-boundary check). Caller must try longer
-/// symbols before their prefixes (e.g. `<=` before `<`).
-fn sym<'a>(symbol: &str, input: &'a str) -> PResult<'a, ()> {
-    match input.strip_prefix(symbol) {
-        Some(rest) => Ok((rest, ())),
-        None => Err(fail(input)),
-    }
+fn line_comment(input: &str) -> PResult<'_, &str> {
+    recognize((tag("//"), take_till(|c| c == '\n' || c == '\r'))).parse(input)
 }
 
-/// Match a keyword, requiring that it is not immediately followed by an
-/// identifier character (so `and` does not match the start of `android`).
-fn keyword<'a>(word: &str, input: &'a str) -> PResult<'a, ()> {
-    match input.strip_prefix(word) {
-        Some(rest) => match rest.chars().next() {
-            Some(next_char) if next_char.is_alphanumeric() || next_char == '_' => Err(fail(input)),
-            _ => Ok((rest, ())),
-        },
-        None => Err(fail(input)),
-    }
+fn block_comment(input: &str) -> PResult<'_, &str> {
+    recognize((tag("/*"), cut((take_until("*/"), tag("*/"))))).parse(input)
+}
+
+/// Wrap a token parser so it also skips leading whitespace and comments — the
+/// lexeme pattern. Replaces repeated `preceded(skip_ws, ...)`.
+fn ws<'a, O, F>(inner: F) -> impl Parser<&'a str, Output = O, Error = Error<&'a str>>
+where
+    F: Parser<&'a str, Output = O, Error = Error<&'a str>>,
+{
+    preceded(skip_ws, inner)
 }
 
 fn is_ident_start(c: char) -> bool {
@@ -107,392 +137,347 @@ fn is_ident_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '_'
 }
 
-/// Parse an identifier: a plain `[A-Za-z_][A-Za-z0-9_]*` word or a
-/// backtick-delimited identifier. Consumes leading whitespace.
-fn identifier(input: &str) -> PResult<'_, String> {
-    let (input, _) = skip_ws(input)?;
-    if let Some(after_backtick) = input.strip_prefix('`') {
-        match after_backtick.find('`') {
-            // A close index of 0 is an empty delimited identifier ("``"), which
-            // is invalid.
-            Some(close) if close > 0 => Ok((
-                &after_backtick[close + 1..],
-                after_backtick[..close].to_string(),
-            )),
+/// A keyword parser: skips leading whitespace, then matches `word` only when it
+/// is not immediately followed by an identifier character (so `and` does not
+/// match the start of `android`).
+fn kw(word: &'static str) -> impl FnMut(&str) -> PResult<'_, ()> {
+    move |input: &str| {
+        let (input, _) = skip_ws(input)?;
+        match input.strip_prefix(word) {
+            Some(rest) if !rest.starts_with(is_ident_char) => Ok((rest, ())),
             _ => Err(fail(input)),
         }
-    } else {
-        let mut chars = input.char_indices();
-        match chars.next() {
-            Some((_, first_char)) if is_ident_start(first_char) => {}
-            _ => return Err(fail(input)),
-        }
-        let name_end = input[1..]
-            .find(|c: char| !is_ident_char(c))
-            .map(|offset| offset + 1)
-            .unwrap_or(input.len());
-        Ok((&input[name_end..], input[..name_end].to_string()))
     }
+}
+
+/// Parse an identifier: a plain `[A-Za-z_][A-Za-z0-9_]*` word or a
+/// backtick-delimited identifier. Consumes leading whitespace. `take_while1`
+/// rejects an empty delimited identifier (`` `` ``).
+fn identifier(input: &str) -> PResult<'_, String> {
+    let plain = recognize((satisfy(is_ident_start), take_while(is_ident_char)));
+    let delimited_ident = delimited(char('`'), take_while1(|c| c != '`'), char('`'));
+    ws(map(alt((delimited_ident, plain)), String::from)).parse(input)
 }
 
 // ---------------------------------------------------------------------------
 // Precedence ladder (lowest to highest binding)
+//
+// Each binary tier is one `fold_many0`: parse an operand, then fold this tier's
+// operator-and-operand pairs left-associatively. `binary_tier` captures that
+// shared shape; each tier supplies its operand parser and an operator parser
+// that yields the `BinaryOp` directly.
 // ---------------------------------------------------------------------------
 
 fn expression(input: &str) -> PResult<'_, Expression> {
     implies_expr(input)
 }
 
-/// Parse one left-associative binary-operator tier of the precedence ladder:
-/// parse a `parse_operand`-level operand, then repeatedly fold this tier's
-/// operators while they keep matching. `operators` is tried in order, so a
-/// longer symbol must precede its prefix (e.g. `!=` before `=`). Each operator
-/// is consumed exactly once via [`Token::consume`].
-fn left_associative_binary<'a>(
+fn binary_tier<'a>(
     input: &'a str,
-    parse_operand: fn(&str) -> PResult<'_, Expression>,
-    operators: &[(Token, BinaryOp)],
+    operand: fn(&str) -> PResult<'_, Expression>,
+    operator: fn(&str) -> PResult<'_, BinaryOp>,
 ) -> PResult<'a, Expression> {
-    let (mut input, mut left) = parse_operand(input)?;
-    loop {
-        let (after_ws, _) = skip_ws(input)?;
-        let matched = operators.iter().find_map(|(token, operator)| {
-            token.consume(after_ws).ok().map(|rest| (rest, *operator))
-        });
-        match matched {
-            Some((rest, operator)) => {
-                let (rest, right) = parse_operand(rest)?;
-                left = binary(operator, left, right);
-                input = rest;
-            }
-            None => break,
-        }
-    }
-    Ok((input, left))
+    let (input, first) = operand(input)?;
+    fold_many0(
+        pair(operator, operand),
+        move || first.clone(),
+        |left, (op, right)| binary(op, left, right),
+    )
+    .parse(input)
 }
 
 fn implies_expr(input: &str) -> PResult<'_, Expression> {
-    left_associative_binary(input, or_expr, &[(Token::Kw("implies"), BinaryOp::Implies)])
+    binary_tier(input, or_expr, implies_op)
+}
+fn implies_op(input: &str) -> PResult<'_, BinaryOp> {
+    value(BinaryOp::Implies, kw("implies")).parse(input)
 }
 
 fn or_expr(input: &str) -> PResult<'_, Expression> {
-    left_associative_binary(
-        input,
-        and_expr,
-        &[
-            (Token::Kw("or"), BinaryOp::Or),
-            (Token::Kw("xor"), BinaryOp::Xor),
-        ],
-    )
+    binary_tier(input, and_expr, or_op)
+}
+fn or_op(input: &str) -> PResult<'_, BinaryOp> {
+    alt((
+        value(BinaryOp::Or, kw("or")),
+        value(BinaryOp::Xor, kw("xor")),
+    ))
+    .parse(input)
 }
 
 fn and_expr(input: &str) -> PResult<'_, Expression> {
-    left_associative_binary(input, membership_expr, &[(Token::Kw("and"), BinaryOp::And)])
+    binary_tier(input, membership_expr, and_op)
+}
+fn and_op(input: &str) -> PResult<'_, BinaryOp> {
+    value(BinaryOp::And, kw("and")).parse(input)
 }
 
 fn membership_expr(input: &str) -> PResult<'_, Expression> {
-    left_associative_binary(
-        input,
-        equality_expr,
-        &[
-            (Token::Kw("in"), BinaryOp::In),
-            (Token::Kw("contains"), BinaryOp::Contains),
-        ],
-    )
+    binary_tier(input, equality_expr, membership_op)
+}
+fn membership_op(input: &str) -> PResult<'_, BinaryOp> {
+    alt((
+        value(BinaryOp::In, kw("in")),
+        value(BinaryOp::Contains, kw("contains")),
+    ))
+    .parse(input)
 }
 
 fn equality_expr(input: &str) -> PResult<'_, Expression> {
-    // Two-char operators are listed before one-char so they match first.
-    left_associative_binary(
-        input,
-        inequality_expr,
-        &[
-            (Token::Sym("!="), BinaryOp::NotEq),
-            (Token::Sym("!~"), BinaryOp::NotEquiv),
-            (Token::Sym("="), BinaryOp::Eq),
-            (Token::Sym("~"), BinaryOp::Equiv),
-        ],
-    )
+    binary_tier(input, inequality_expr, equality_op)
+}
+fn equality_op(input: &str) -> PResult<'_, BinaryOp> {
+    // Two-char operators before one-char so they match first.
+    ws(alt((
+        value(BinaryOp::NotEq, tag("!=")),
+        value(BinaryOp::NotEquiv, tag("!~")),
+        value(BinaryOp::Eq, char('=')),
+        value(BinaryOp::Equiv, char('~')),
+    )))
+    .parse(input)
 }
 
 fn inequality_expr(input: &str) -> PResult<'_, Expression> {
-    left_associative_binary(
-        input,
-        union_expr,
-        &[
-            (Token::Sym("<="), BinaryOp::Le),
-            (Token::Sym(">="), BinaryOp::Ge),
-            (Token::Sym("<"), BinaryOp::Lt),
-            (Token::Sym(">"), BinaryOp::Gt),
-        ],
-    )
+    binary_tier(input, union_expr, inequality_op)
+}
+fn inequality_op(input: &str) -> PResult<'_, BinaryOp> {
+    ws(alt((
+        value(BinaryOp::Le, tag("<=")),
+        value(BinaryOp::Ge, tag(">=")),
+        value(BinaryOp::Lt, char('<')),
+        value(BinaryOp::Gt, char('>')),
+    )))
+    .parse(input)
 }
 
 fn union_expr(input: &str) -> PResult<'_, Expression> {
-    left_associative_binary(input, type_expr, &[(Token::Sym("|"), BinaryOp::Union)])
+    binary_tier(input, type_expr, union_op)
+}
+fn union_op(input: &str) -> PResult<'_, BinaryOp> {
+    value(BinaryOp::Union, ws(char('|'))).parse(input)
 }
 
+/// `is` / `as` differ from the other tiers: the right operand is a type name,
+/// not an expression, so this is its own `fold_many0`.
 fn type_expr(input: &str) -> PResult<'_, Expression> {
-    let (mut input, mut left) = additive_expr(input)?;
-    loop {
-        let (after_ws, _) = skip_ws(input)?;
-        let matched = if keyword("is", after_ws).is_ok() {
-            Some((TypeOperator::Is, "is"))
-        } else if keyword("as", after_ws).is_ok() {
-            Some((TypeOperator::As, "as"))
-        } else {
-            None
-        };
-        match matched {
-            Some((operator, keyword_text)) => {
-                let rest = keyword(keyword_text, after_ws)?.0;
-                let (rest, type_name) = type_specifier(rest)?;
-                left = Expression::TypeOp {
-                    op: operator,
-                    operand: Box::new(left),
-                    type_specifier: type_name,
-                };
-                input = rest;
-            }
-            None => break,
-        }
-    }
-    Ok((input, left))
+    let (input, first) = additive_expr(input)?;
+    fold_many0(
+        pair(type_op, type_specifier),
+        move || first.clone(),
+        |operand, (op, type_specifier)| Expression::TypeOp {
+            op,
+            operand: Box::new(operand),
+            type_specifier,
+        },
+    )
+    .parse(input)
+}
+fn type_op(input: &str) -> PResult<'_, TypeOperator> {
+    alt((
+        value(TypeOperator::Is, kw("is")),
+        value(TypeOperator::As, kw("as")),
+    ))
+    .parse(input)
 }
 
 fn additive_expr(input: &str) -> PResult<'_, Expression> {
-    left_associative_binary(
-        input,
-        multiplicative_expr,
-        &[
-            (Token::Sym("+"), BinaryOp::Add),
-            (Token::Sym("-"), BinaryOp::Sub),
-            (Token::Sym("&"), BinaryOp::Concat),
-        ],
-    )
+    binary_tier(input, multiplicative_expr, additive_op)
+}
+fn additive_op(input: &str) -> PResult<'_, BinaryOp> {
+    ws(alt((
+        value(BinaryOp::Add, char('+')),
+        value(BinaryOp::Sub, char('-')),
+        value(BinaryOp::Concat, char('&')),
+    )))
+    .parse(input)
 }
 
 fn multiplicative_expr(input: &str) -> PResult<'_, Expression> {
-    left_associative_binary(
-        input,
-        polarity_expr,
-        &[
-            (Token::Sym("*"), BinaryOp::Mul),
-            (Token::Sym("/"), BinaryOp::Div),
-            (Token::Kw("div"), BinaryOp::IntDiv),
-            (Token::Kw("mod"), BinaryOp::Mod),
-        ],
-    )
+    binary_tier(input, polarity_expr, multiplicative_op)
+}
+fn multiplicative_op(input: &str) -> PResult<'_, BinaryOp> {
+    ws(alt((
+        value(BinaryOp::Mul, char('*')),
+        value(BinaryOp::Div, char('/')),
+        value(BinaryOp::IntDiv, kw("div")),
+        value(BinaryOp::Mod, kw("mod")),
+    )))
+    .parse(input)
 }
 
-/// A matchable operator token: either a plain symbol or a word-bounded keyword.
-enum Token {
-    Sym(&'static str),
-    Kw(&'static str),
-}
-
-impl Token {
-    fn consume<'a>(&self, input: &'a str) -> Result<&'a str, nom::Err<Error<&'a str>>> {
-        match self {
-            Token::Sym(symbol) => Ok(sym(symbol, input)?.0),
-            Token::Kw(word) => Ok(keyword(word, input)?.0),
-        }
-    }
-}
-
+/// Unary `+`/`-`. Recurses into itself so the operand descends through the
+/// postfix level, making `.` and `[]` bind tighter than the sign.
 fn polarity_expr(input: &str) -> PResult<'_, Expression> {
-    let (after_ws, _) = skip_ws(input)?;
-    if let Ok((rest, _)) = sym("-", after_ws) {
-        let (rest, operand) = polarity_expr(rest)?;
-        return Ok((
-            rest,
+    // Every recursive descent (ladder operands, parens, args, indexers, unary
+    // chains) passes through here, so one depth guard bounds them all.
+    let _guard = DepthGuard::enter(input)?;
+    let (input, _) = skip_ws(input)?;
+    alt((
+        map(preceded(char('-'), polarity_expr), |operand| {
             Expression::Unary {
                 op: UnaryOp::Neg,
                 operand: Box::new(operand),
-            },
-        ));
-    }
-    if let Ok((rest, _)) = sym("+", after_ws) {
-        let (rest, operand) = polarity_expr(rest)?;
-        return Ok((
-            rest,
+            }
+        }),
+        map(preceded(char('+'), polarity_expr), |operand| {
             Expression::Unary {
                 op: UnaryOp::Pos,
                 operand: Box::new(operand),
-            },
-        ));
-    }
-    postfix_expr(input)
+            }
+        }),
+        postfix_expr,
+    ))
+    .parse(input)
+}
+
+/// A postfix operation applied to a base expression.
+enum Postfix {
+    Member(String),
+    Call(String, Vec<Expression>),
+    Index(Expression),
 }
 
 fn postfix_expr(input: &str) -> PResult<'_, Expression> {
-    let (mut input, mut left) = term(input)?;
-    loop {
-        let (after_ws, _) = skip_ws(input)?;
-        if let Ok((rest, _)) = sym(".", after_ws) {
-            let (rest, invocation) = invocation_after_dot(rest, left)?;
-            left = invocation;
-            input = rest;
-            continue;
-        }
-        if let Ok((rest, _)) = sym("[", after_ws) {
-            let (rest, index) = expression(rest)?;
-            let (rest, _) = skip_ws(rest)?;
-            let (rest, _) = sym("]", rest)?;
-            left = Expression::Indexer {
-                base: Box::new(left),
-                index: Box::new(index),
-            };
-            input = rest;
-            continue;
-        }
-        break;
-    }
-    Ok((input, left))
+    let (input, base) = term(input)?;
+    fold_many0(
+        alt((dot_invocation, indexer)),
+        move || base.clone(),
+        apply_postfix,
+    )
+    .parse(input)
 }
 
-/// Parse the invocation following a `.`: either `field` (member) or `name(args)`
-/// (method call), attached to `base`.
-fn invocation_after_dot(input: &str, base: Expression) -> PResult<'_, Expression> {
+/// Parse `.field` or `.name(args)` following a base expression.
+fn dot_invocation(input: &str) -> PResult<'_, Postfix> {
+    let (input, _) = ws(char('.')).parse(input)?;
     let (input, name) = identifier(input)?;
-    let (after_ws, _) = skip_ws(input)?;
-    if let Ok((rest, _)) = sym("(", after_ws) {
-        let (rest, args) = arg_list(rest)?;
-        let (rest, _) = skip_ws(rest)?;
-        let (rest, _) = sym(")", rest)?;
-        Ok((
-            rest,
-            Expression::Function {
-                base: Some(Box::new(base)),
-                name,
-                args,
-            },
-        ))
-    } else {
-        Ok((
-            input,
-            Expression::Path {
-                base: Box::new(base),
-                field: name,
-            },
-        ))
+    let (input, args) = opt(argument_list).parse(input)?;
+    Ok((
+        input,
+        match args {
+            Some(args) => Postfix::Call(name, args),
+            None => Postfix::Member(name),
+        },
+    ))
+}
+
+fn indexer(input: &str) -> PResult<'_, Postfix> {
+    map(
+        delimited(ws(char('[')), expression, ws(char(']'))),
+        Postfix::Index,
+    )
+    .parse(input)
+}
+
+fn apply_postfix(base: Expression, postfix: Postfix) -> Expression {
+    match postfix {
+        Postfix::Member(field) => Expression::Path {
+            base: Box::new(base),
+            field,
+        },
+        Postfix::Call(name, args) => Expression::Function {
+            base: Some(Box::new(base)),
+            name,
+            args,
+        },
+        Postfix::Index(index) => Expression::Indexer {
+            base: Box::new(base),
+            index: Box::new(index),
+        },
     }
 }
 
-/// Parse a comma-separated, possibly empty argument list (the closing `)` is
-/// consumed by the caller).
-fn arg_list(input: &str) -> PResult<'_, Vec<Expression>> {
-    let (after_ws, _) = skip_ws(input)?;
-    if after_ws.starts_with(')') {
-        return Ok((input, Vec::new()));
-    }
-    let (mut input, first) = expression(input)?;
-    let mut args = vec![first];
-    loop {
-        let (after_ws, _) = skip_ws(input)?;
-        if let Ok((rest, _)) = sym(",", after_ws) {
-            let (rest, arg) = expression(rest)?;
-            args.push(arg);
-            input = rest;
-        } else {
-            break;
-        }
-    }
-    Ok((input, args))
+/// A parenthesized, comma-separated argument list.
+fn argument_list(input: &str) -> PResult<'_, Vec<Expression>> {
+    delimited(
+        ws(char('(')),
+        separated_list0(ws(char(',')), expression),
+        ws(char(')')),
+    )
+    .parse(input)
 }
 
 // ---------------------------------------------------------------------------
-// Terms
+// Terms (leaves)
 // ---------------------------------------------------------------------------
 
 fn term(input: &str) -> PResult<'_, Expression> {
-    let (input, _) = skip_ws(input)?;
+    // Each branch consumes its own leading whitespace and returns an error
+    // (never panics) when it does not match, so `alt` can try the next one.
+    alt((
+        parenthesized,
+        empty_literal,
+        variable,
+        special_variable,
+        datetime_literal,
+        string_term,
+        number_or_quantity,
+        boolean,
+        identifier_or_call,
+    ))
+    .parse(input)
+}
 
-    // Parenthesized expression.
-    if let Ok((rest, _)) = sym("(", input) {
-        let (rest, expr) = expression(rest)?;
-        let (rest, _) = skip_ws(rest)?;
-        let (rest, _) = sym(")", rest)?;
-        return Ok((rest, expr));
-    }
+fn parenthesized(input: &str) -> PResult<'_, Expression> {
+    delimited(ws(char('(')), expression, ws(char(')'))).parse(input)
+}
 
-    // Empty collection literal `{}` (whitespace allowed between braces).
-    if let Ok((rest, _)) = sym("{", input) {
-        let (rest, _) = skip_ws(rest)?;
-        let (rest, _) = sym("}", rest)?;
-        return Ok((rest, Expression::Empty));
-    }
+fn empty_literal(input: &str) -> PResult<'_, Expression> {
+    value(Expression::Empty, (ws(char('{')), ws(char('}')))).parse(input)
+}
 
-    // Environment variable `%name` or `%'string'`.
-    if let Ok((rest, _)) = sym("%", input) {
-        return external_constant(rest);
-    }
+fn boolean(input: &str) -> PResult<'_, Expression> {
+    alt((
+        value(Expression::Boolean(true), kw("true")),
+        value(Expression::Boolean(false), kw("false")),
+    ))
+    .parse(input)
+}
 
-    // Special variables.
-    if let Ok((rest, _)) = sym("$", input) {
-        if let Ok((rest, _)) = keyword("this", rest) {
-            return Ok((rest, Expression::This));
-        }
-        if let Ok((rest, _)) = keyword("index", rest) {
-            return Ok((rest, Expression::Index));
-        }
-        if let Ok((rest, _)) = keyword("total", rest) {
-            return Ok((rest, Expression::Total));
-        }
-        return Err(fail(input));
-    }
-
-    // Date / DateTime / Time literal.
-    if input.starts_with('@') {
-        return datetime_literal(input);
-    }
-
-    // String literal.
+/// Environment variable `%name` or `%'string'`.
+fn variable(input: &str) -> PResult<'_, Expression> {
+    let (input, _) = ws(char('%')).parse(input)?;
     if input.starts_with('\'') {
-        let (rest, text) = string_literal(input)?;
-        return Ok((rest, Expression::String(text)));
+        let (input, name) = string_literal(input)?;
+        Ok((input, Expression::Variable(name)))
+    } else {
+        let (input, name) = identifier(input)?;
+        Ok((input, Expression::Variable(name)))
     }
+}
 
-    // Number or quantity literal.
-    if input.chars().next().is_some_and(|c| c.is_ascii_digit()) {
-        return number_or_quantity(input);
-    }
+/// Special variables `$this`, `$index`, `$total`.
+fn special_variable(input: &str) -> PResult<'_, Expression> {
+    let (input, _) = ws(char('$')).parse(input)?;
+    alt((
+        value(Expression::This, kw("this")),
+        value(Expression::Index, kw("index")),
+        value(Expression::Total, kw("total")),
+    ))
+    .parse(input)
+}
 
-    // Boolean keywords (must precede identifier).
-    if let Ok((rest, _)) = keyword("true", input) {
-        return Ok((rest, Expression::Boolean(true)));
-    }
-    if let Ok((rest, _)) = keyword("false", input) {
-        return Ok((rest, Expression::Boolean(false)));
-    }
+fn string_term(input: &str) -> PResult<'_, Expression> {
+    let (input, _) = skip_ws(input)?;
+    let (input, text) = string_literal(input)?;
+    Ok((input, Expression::String(text)))
+}
 
-    // Identifier, optionally a bare function call `name(args)`.
-    let (after_ident, name) = identifier(input)?;
-    let (after_ws, _) = skip_ws(after_ident)?;
-    if let Ok((rest, _)) = sym("(", after_ws) {
-        let (rest, args) = arg_list(rest)?;
-        let (rest, _) = skip_ws(rest)?;
-        let (rest, _) = sym(")", rest)?;
-        return Ok((
-            rest,
-            Expression::Function {
+/// An identifier term, promoted to a bare function call `name(args)` when a `(`
+/// follows.
+fn identifier_or_call(input: &str) -> PResult<'_, Expression> {
+    let (input, name) = identifier(input)?;
+    let (input, args) = opt(argument_list).parse(input)?;
+    Ok((
+        input,
+        match args {
+            Some(args) => Expression::Function {
                 base: None,
                 name,
                 args,
             },
-        ));
-    }
-    Ok((after_ident, Expression::Identifier(name)))
-}
-
-fn external_constant(input: &str) -> PResult<'_, Expression> {
-    if input.starts_with('\'') {
-        let (rest, name) = string_literal(input)?;
-        Ok((rest, Expression::Variable(name)))
-    } else {
-        let (rest, name) = identifier(input)?;
-        Ok((rest, Expression::Variable(name)))
-    }
+            None => Expression::Identifier(name),
+        },
+    ))
 }
 
 /// The calendar-duration unit keywords recognized in quantity literals.
@@ -516,6 +501,7 @@ const CALENDAR_UNITS: &[&str] = &[
 ];
 
 fn number_or_quantity(input: &str) -> PResult<'_, Expression> {
+    let (input, _) = skip_ws(input)?;
     let (input, (number_expr, number_text)) = number(input)?;
 
     // Attempt a unit to form a quantity. A UCUM unit is a quoted string; a
@@ -533,7 +519,7 @@ fn number_or_quantity(input: &str) -> PResult<'_, Expression> {
         ));
     }
     for unit in CALENDAR_UNITS {
-        if let Ok((rest, _)) = keyword(unit, after_ws) {
+        if let Ok((rest, _)) = kw(unit)(after_ws) {
             return Ok((
                 rest,
                 Expression::Quantity {
@@ -549,41 +535,28 @@ fn number_or_quantity(input: &str) -> PResult<'_, Expression> {
 }
 
 /// Parse an unsigned number, returning the AST node and its exact source text.
-/// A `.` is only consumed as a decimal point when followed by a digit, so
-/// `7.combine(3)` leaves `.combine(3)` for path navigation.
+/// `opt((char('.'), digit1))` consumes a `.` only when a digit follows, so
+/// `7.combine(3)` leaves `.combine(3)` for path navigation. Assumes leading
+/// whitespace is already consumed.
 fn number(input: &str) -> PResult<'_, (Expression, String)> {
-    let int_end = input
-        .find(|c: char| !c.is_ascii_digit())
-        .unwrap_or(input.len());
-    if int_end == 0 {
-        return Err(fail(input));
-    }
-    let int_part = &input[..int_end];
-    let rest = &input[int_end..];
-
-    if let Some(after_dot) = rest.strip_prefix('.') {
-        let frac_end = after_dot
-            .find(|c: char| !c.is_ascii_digit())
-            .unwrap_or(after_dot.len());
-        if frac_end > 0 {
-            let text = format!("{int_part}.{}", &after_dot[..frac_end]);
-            let after_fraction = &after_dot[frac_end..];
-            return Ok((after_fraction, (Expression::Decimal(text.clone()), text)));
-        }
-    }
-
-    let text = int_part.to_string();
-    match int_part.parse::<i64>() {
-        Ok(value) => Ok((rest, (Expression::Integer(value), text))),
-        Err(_) => Ok((rest, (Expression::Decimal(text.clone()), text))),
-    }
+    let (rest, text) = recognize((digit1, opt((char('.'), digit1)))).parse(input)?;
+    let expr = if text.contains('.') {
+        Expression::Decimal(text.to_string())
+    } else {
+        // A bare integer literal that overflows i64 is an error, not a silent
+        // reclassification to Decimal (which would change its type).
+        let value = text.parse::<i64>().map_err(|_| fail(input))?;
+        Expression::Integer(value)
+    };
+    Ok((rest, (expr, text.to_string())))
 }
 
-/// Parse a single-quoted string literal, decoding escape sequences. Assumes the
-/// leading `'` is present.
+/// Parse a single-quoted string literal, decoding escape sequences. Returns an
+/// error (never panics) if the input does not start with `'`.
 fn string_literal(input: &str) -> PResult<'_, String> {
-    let bytes = input.as_bytes();
-    debug_assert_eq!(bytes.first(), Some(&b'\''));
+    if !input.starts_with('\'') {
+        return Err(fail(input));
+    }
     let mut decoded = String::new();
     let mut chars = input[1..].char_indices();
     while let Some((_, c)) = chars.next() {
@@ -625,11 +598,15 @@ fn string_literal(input: &str) -> PResult<'_, String> {
     Err(fail(input))
 }
 
-/// Parse a `@`-prefixed date, date-time, or time literal. The `@` (and `T` for
-/// time) is stripped; the remaining textual form is stored for later semantic
-/// parsing.
+/// Parse a `@`-prefixed date, date-time, or time literal. Assumes leading
+/// whitespace is already consumed; errors (never panics) if the input does not
+/// start with `@`.
 fn datetime_literal(input: &str) -> PResult<'_, Expression> {
-    let after_at = &input[1..]; // drop '@'
+    let (input, _) = skip_ws(input)?;
+    let after_at = match input.strip_prefix('@') {
+        Some(rest) => rest,
+        None => return Err(fail(input)),
+    };
 
     // Time literal: `@T...`
     if let Some(after_t) = after_at.strip_prefix('T') {
