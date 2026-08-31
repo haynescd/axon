@@ -42,12 +42,12 @@ stutter is part of Stage 1.
 | Module | Responsibility | Introduced |
 |--------|----------------|-----------|
 | `axon::parser` | `&str` → `Expression` AST (`parse`, `all_consuming`) | Stage 1 |
-| `axon::ast` | `Expression` node types | Stage 1 |
+| `axon::parser::ast` | `Expression` node types | Stage 1 |
 | `axon::value` | `Value` enum + `Collection = Vec<Value>`; the FHIRPath type system | Stage 2 |
 | `axon::eval` | AST × input collection → result collection | Stage 2 |
 | `axon::functions` | The invocation library (existence, filtering, …) | Stage 3+ |
 | `axon::model` | R4 metadata (path/type, choice types, subtypes) loaded from JSON | Stage 6 |
-| `axon::api` | `evaluate`, `compile`, `Options` (public surface) | Stage 2, extended in 8 |
+| crate root (`axon`) | Public API: `parse` today; `evaluate`, `compile`, `Options` to follow | Stage 1, extended in 2 & 8 |
 | `axon::error` | `AxonError` — parse & evaluation errors | Stage 1 |
 | `bin/axon` | `clap` CLI wrapping the public API | Stage 8 |
 
